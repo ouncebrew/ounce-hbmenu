@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <zlib.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 
 #ifndef __WIN32__
 #include <sys/socket.h>
@@ -34,6 +35,17 @@ typedef uint32_t in_addr_t;
 
 #define ZLIB_CHUNK (16 * 1024)
 #define FILE_BUFFER_SIZE (128*1024)
+
+/* A file length that asks to run a file already on the SD card instead of
+ * uploading one: nxlink --run. No upload has this length, and a menu
+ * without this request fails to truncate a file to it. */
+#define NETLOADER_RUN_EXISTING (-1)
+/* The response when the file of a run request does not exist. */
+#define NETLOADER_RESPONSE_NOT_FOUND (-4)
+/* A run request names its file by its full SD path, with this prefix. A menu
+ * without run requests puts the name under its root folder, where a path
+ * with this prefix cannot exist, so it never truncates or removes a file. */
+#define NETLOADER_RUN_PATH_PREFIX "sdmc:/"
 
 static int netloader_listenfd = -1;
 static int netloader_datafd   = -1;
@@ -365,6 +377,43 @@ static int decompress(int sock, FILE *fh, size_t filesize) {
 
 
 //---------------------------------------------------------------------------------
+static int receiveArgs(menuEntry_s *me, int sock) {
+//---------------------------------------------------------------------------------
+    argData_s* ad = &me->args;
+    int netloaded_cmdlen = 0;
+    int len = recvall(sock,(char*)&netloaded_cmdlen,4,0);
+
+    if (len != 4) {
+        netloader_error("Error getting netloaded_cmdlen",errno);
+        return -1;
+    }
+
+    if ((ad->dst+netloaded_cmdlen) >= (char*)(ad->buf + sizeof(ad->buf))) netloaded_cmdlen = (uintptr_t)ad->buf + sizeof(ad->buf)-1 - (uintptr_t)ad->dst;
+
+    len = recvall(sock,ad->dst, netloaded_cmdlen,0);
+
+    if (len != netloaded_cmdlen) {
+        netloader_error("Error getting args",errno);
+        return -1;
+    }
+
+    while(netloaded_cmdlen) {
+        size_t len = strlen(ad->dst) + 1;
+        ad->dst += len;
+        ad->buf[0]++;
+        netloaded_cmdlen -= len;
+    }
+    return 0;
+}
+
+//---------------------------------------------------------------------------------
+static bool isExistingFile(const char *path) {
+//---------------------------------------------------------------------------------
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+//---------------------------------------------------------------------------------
 int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
 //---------------------------------------------------------------------------------
     int len, namelen, filelen;
@@ -397,15 +446,29 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
         return -1;
     }
 
+    const bool run_existing = filelen == NETLOADER_RUN_EXISTING;
+
     mtx_lock(&netloader_mtx);
-    netloader_filelen = filelen;
+    netloader_filelen = run_existing ? 0 : filelen;
     mtx_unlock(&netloader_mtx);
 
     int response = 0;
 
-    sanitisePath(filepath);
-
-    snprintf(me->path, sizeof(me->path)-1, "%s%s%s", menuGetRootPath(), DIRECTORY_SEPARATOR, filepath);
+    if (run_existing) {
+        const size_t prefix_len = strlen(NETLOADER_RUN_PATH_PREFIX);
+        if (strncmp(filepath, NETLOADER_RUN_PATH_PREFIX, prefix_len) != 0) {
+            response = NETLOADER_RESPONSE_NOT_FOUND;
+            netloader_error("Not an sdmc:/ path", ENOENT);
+            send(sock,(char *)&response,sizeof(response),0);
+            return response;
+        }
+        memmove(filepath, filepath + prefix_len, strlen(filepath + prefix_len) + 1);
+        sanitisePath(filepath);
+        snprintf(me->path, sizeof(me->path)-1, "%s%s", NETLOADER_RUN_PATH_PREFIX, filepath);
+    } else {
+        sanitisePath(filepath);
+        snprintf(me->path, sizeof(me->path)-1, "%s%s%s", menuGetRootPath(), DIRECTORY_SEPARATOR, filepath);
+    }
     // make sure it's terminated
     me->path[sizeof(me->path)-1] = 0;
     strncpy(filepath, me->path, sizeof(filepath)-1); // menuEntryLoad() below will overwrite me->path, so copy me->path to filepath and use that instead.
@@ -414,6 +477,13 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
     argData_s* ad = &me->args;
     ad->dst = (char*)&ad->buf[1];
     ad->nxlink_host = remote;
+
+    if (run_existing && !isExistingFile(filepath)) {
+        response = NETLOADER_RESPONSE_NOT_FOUND;
+        netloader_error("File not found", ENOENT);
+        send(sock,(char *)&response,sizeof(response),0);
+        return response;
+    }
 
     const char* ext = getExtension(me->path);
     if (ext && strcasecmp(ext, ".nro")==0)
@@ -426,6 +496,14 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
             netloader_error("File-extension/filename not recognized",0);
         }
         menuEntryFree(me, false); // We don't need any of the buffers which may have been allocated.
+    }
+
+    /* A run request has no file data: only its arguments follow. */
+    if (run_existing) {
+        send(sock,(char *)&response,sizeof(response),0);
+        if (response == 0)
+            response = receiveArgs(me, sock);
+        return response;
     }
 
 #ifndef _WIN32
@@ -474,7 +552,6 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
         //printf("transferring %s\n%d bytes.\n", filepath, filelen);
 
         if (decompress(sock,file,filelen)==Z_OK) {
-            int netloaded_cmdlen = 0;
             len = sendall(sock,(char *)&response,sizeof(response),0);
 
             if (len != sizeof(response)) {
@@ -484,34 +561,8 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
 
             //printf("\ntransferring command line\n");
 
-            if (response == 0 ) {
-                len = recvall(sock,(char*)&netloaded_cmdlen,4,0);
-
-                if (len != 4) {
-                    netloader_error("Error getting netloaded_cmdlen",errno);
-                    response = -1;
-                }
-            }
-
-            if (response == 0 ) {
-                if ((me->args.dst+netloaded_cmdlen) >= (char*)(me->args.buf + sizeof(me->args.buf))) netloaded_cmdlen = (uintptr_t)me->args.buf + sizeof(me->args.buf)-1 - (uintptr_t)me->args.dst;
-
-                len = recvall(sock,me->args.dst, netloaded_cmdlen,0);
-
-                if (len != netloaded_cmdlen) {
-                    netloader_error("Error getting args",errno);
-                    response = -1;
-                }
-            }
-
-            if (response == 0 ) {
-                while(netloaded_cmdlen) {
-                    size_t len = strlen(me->args.dst) + 1;
-                    ad->dst += len;
-                    ad->buf[0]++;
-                    netloaded_cmdlen -= len;
-                }
-            }
+            if (response == 0 )
+                response = receiveArgs(me, sock);
 
         } else {
             response = -1;
