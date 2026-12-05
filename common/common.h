@@ -154,6 +154,14 @@ static inline void FreeImageBuffer(void *buffer)
     free(buffer);
 }
 
+/* Upstream's logical layout. Switch 2 gets the same values from
+ * switch2/render_scale.h below; the other builds need them for shared code
+ * such as menu.c's scrollbar. */
+#ifndef __SWITCH2__
+#define HBMENU_LOGICAL_WIDTH 1280u
+#define HBMENU_LOGICAL_HEIGHT 720u
+#endif
+
 #ifdef __SWITCH__
 extern uint8_t* g_framebuf;
 extern u32 g_framebuf_width;

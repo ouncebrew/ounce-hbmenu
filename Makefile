@@ -4,9 +4,14 @@ ifeq ($(RELEASE),)
 	export APP_VERSION	:=	$(APP_VERSION)-$(shell git describe --dirty --always)
 endif
 
-.PHONY: clean all nx pc dist-bin
+.PHONY: clean all switch2 nx pc dist-bin
 
-all: nx pc
+# This fork ships the Switch 2 build (as CI does). The upstream nx and pc
+# targets are kept but are not maintained and do not currently build.
+all: switch2
+
+switch2:
+	$(MAKE) -f switch2/Makefile
 
 romfs:
 	@mkdir -p romfs
@@ -25,6 +30,7 @@ pc:	romfs/assets.zip
 	$(MAKE) -f Makefile.pc
 
 clean:
+	$(MAKE) -f switch2/Makefile clean
 	@rm -Rf romfs
 	$(MAKE) -f Makefile.pc clean
 	$(MAKE) -f Makefile.nx clean
